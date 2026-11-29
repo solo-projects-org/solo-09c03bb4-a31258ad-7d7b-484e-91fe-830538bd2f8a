@@ -193,7 +193,7 @@ def _pieces_for(
         own = [
             segment
             for segment in candidates
-            if any(road.key == disease.road.key for road in segment.covering)
+            if segment.covers(disease.road.row)
         ]
         chosen = (own or candidates or [None])[0]
         if chosen is None:

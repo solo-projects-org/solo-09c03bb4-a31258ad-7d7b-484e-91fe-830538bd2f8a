@@ -8,8 +8,9 @@ one.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import BinaryIO
 
-from .export import diseases_csv, roads_csv
+from .export import diseases_csv, roads_csv, write_diseases_csv, write_roads_csv
 from .mapping import map_diseases, placement_index, resolve_diseases
 from .models import DiseasePiece, Issue, NewSegment
 from .parsing import (
@@ -54,6 +55,12 @@ class BatchResult:
 
     def diseases_csv(self) -> bytes:
         return diseases_csv(self.pieces)
+
+    def write_roads_csv(self, binary: BinaryIO) -> None:
+        write_roads_csv(self.segments, binary)
+
+    def write_diseases_csv(self, binary: BinaryIO) -> None:
+        write_diseases_csv(self.pieces, binary)
 
     @property
     def reverse_overlap_segments(self) -> list[NewSegment]:

@@ -8,7 +8,6 @@ from the very same run.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -23,6 +22,7 @@ from urllib.parse import quote
 from flask import Flask, abort, render_template, request, send_file
 
 from road_split.geometry import format_metres, format_ratio
+from road_split.models import Issue
 from road_split.pipeline import BatchResult, run_batch
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,10 +39,16 @@ DEFAULT_BATCH_DIR = Path(tempfile.gettempdir()) / "road-split-batches"
 @dataclass
 class StoredBatch:
     created: float
-    roads_csv: bytes
-    diseases_csv: bytes
+    directory: Path
     road_count: int
     piece_count: int
+
+    def csv_path(self, kind: str) -> Path | None:
+        if kind == "roads":
+            return self.directory / "roads.csv"
+        if kind == "diseases":
+            return self.directory / "diseases.csv"
+        return None
 
 
 class BatchStore:
@@ -61,12 +67,16 @@ class BatchStore:
     def put(self, result: BatchResult) -> str:
         token = secrets.token_urlsafe(18)
         # Build the batch in a sibling directory and rename it into place, so a
-        # concurrent download never sees a half-written batch.
+        # concurrent download never sees a half-written batch.  Each table is
+        # streamed straight to its file; if either write fails, the staging
+        # directory (both tables) is removed and nothing is downloadable.
         staging = self._root / f".tmp-{token}"
         staging.mkdir(parents=True, exist_ok=False)
         try:
-            (staging / "roads.csv").write_bytes(result.roads_csv())
-            (staging / "diseases.csv").write_bytes(result.diseases_csv())
+            with (staging / "roads.csv").open("wb") as roads_file:
+                result.write_roads_csv(roads_file)
+            with (staging / "diseases.csv").open("wb") as diseases_file:
+                result.write_diseases_csv(diseases_file)
             meta = {
                 "created": time.time(),
                 "road_count": len(result.segments),
@@ -87,17 +97,17 @@ class BatchStore:
         meta_path = directory / "meta.json"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            roads_csv = (directory / "roads.csv").read_bytes()
-            diseases_csv = (directory / "diseases.csv").read_bytes()
-        except (OSError, ValueError):
+            for name in ("roads.csv", "diseases.csv"):
+                if not (directory / name).is_file():
+                    return None
+        except (OSError, ValueError, KeyError):
             return None
         if time.time() - meta["created"] > BATCH_TTL_SECONDS:
             self._remove(directory)
             return None
         return StoredBatch(
             created=meta["created"],
-            roads_csv=roads_csv,
-            diseases_csv=diseases_csv,
+            directory=directory,
             road_count=meta["road_count"],
             piece_count=meta["piece_count"],
         )
@@ -179,7 +189,24 @@ def create_app() -> Flask:
                 400,
             )
         result = run_batch(roads_file.read(), diseases_file.read())
-        token = store.put(result) if result.ok else None
+        token = None
+        if result.ok:
+            try:
+                token = store.put(result)
+            except OSError as exc:
+                # Writing either table failed.  The store removed the partial
+                # batch, so neither table has a download link; report it as a
+                # batch issue instead of leaking a half-written export.
+                result = BatchResult(
+                    issues=[
+                        Issue(
+                            "batch",
+                            None,
+                            None,
+                            f"结果写盘失败（{exc.strerror or exc}），本批不提供下载，请重试",
+                        )
+                    ]
+                )
         return render_result(result, "处理结果", mode="upload", token=token)
 
     @app.post("/demo")
@@ -189,7 +216,21 @@ def create_app() -> Flask:
         if not roads_path.is_file() or not diseases_path.is_file():
             abort(404, description="示例文件不存在")
         result = run_batch(roads_path.read_bytes(), diseases_path.read_bytes())
-        token = store.put(result) if result.ok else None
+        token = None
+        if result.ok:
+            try:
+                token = store.put(result)
+            except OSError as exc:
+                result = BatchResult(
+                    issues=[
+                        Issue(
+                            "batch",
+                            None,
+                            None,
+                            f"结果写盘失败（{exc.strerror or exc}），本批不提供下载，请重试",
+                        )
+                    ]
+                )
         return render_result(result, "反向重合示例", mode="demo", token=token)
 
     @app.get("/download/<token>/<kind>")
@@ -197,15 +238,16 @@ def create_app() -> Flask:
         batch = store.get(token)
         if batch is None:
             abort(410, description="该批结果不存在或已过期，请重新处理上传文件")
+        path = batch.csv_path(kind)
+        if path is None:
+            abort(404)
         if kind == "roads":
-            return _csv_download(batch.roads_csv, "roads.csv", "新路段表.csv")
-        if kind == "diseases":
-            return _csv_download(batch.diseases_csv, "diseases.csv", "病害新段对照表.csv")
-        abort(404)
+            return _csv_download(path, "roads.csv", "新路段表.csv")
+        return _csv_download(path, "diseases.csv", "病害新段对照表.csv")
 
     @app.get("/samples/<name>")
     def sample_file(name: str):
-        if name not in {"roads.csv", "diseases.csv"}:
+        if name not in {"roads.csv", "diseases.csv", "roads_dense.csv", "diseases_dense.csv"}:
             abort(404)
         path = SAMPLE_DIR / name
         if not path.is_file():
@@ -230,10 +272,14 @@ def create_app() -> Flask:
     return app
 
 
-def _csv_download(data: bytes, ascii_name: str, chinese_name: str):
-    """Serve CSV with an ASCII filename fallback plus the RFC 5987 UTF-8 name."""
+def _csv_download(path: Path, ascii_name: str, chinese_name: str):
+    """Serve CSV with an ASCII filename fallback plus the RFC 5987 UTF-8 name.
+
+    Flask streams from the on-disk path, so serving a large table does not
+    first read the whole file into memory.
+    """
     response = send_file(
-        io.BytesIO(data),
+        path,
         mimetype="text/csv; charset=utf-8",
         as_attachment=True,
         download_name=ascii_name,

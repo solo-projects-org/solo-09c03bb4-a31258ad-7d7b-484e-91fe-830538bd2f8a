@@ -12,16 +12,22 @@ Every new segment points along the line's canonical direction.  That keeps the
 new table independent of upload order, and mapping ratios only needs an exact
 linear transform.  Computation is integer-only: no metre-by-metre expansion,
 so kilometre-long segments with many overlaps are cheap and exact.
+
+The sweep updates the covering set by the rows that actually start or end at
+each break, so it never re-scans a group's old rows per stretch.  What it
+stores per stretch is a shared coverage chain (see ``models.Coverage``) rather
+than a fresh copy of the list, so a dense stack of nested rows costs storage
+proportional to its break-points plus the rows added or removed there, not to
+the number of stretches times the number of covering rows.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from itertools import pairwise
 
 from .geometry import Direction, Point
-from .models import NewSegment, Road
+from .models import EMPTY_COVERAGE, Coverage, NewSegment
 
 
 @dataclass(frozen=True)
@@ -108,13 +114,24 @@ def group_by_line(roads: list[Road]) -> list[LineGroup]:
     return groups
 
 
-def _sweep(group: LineGroup) -> list[tuple[int, int, list[ProjectedRow]]]:
+@dataclass(frozen=True)
+class Stretch:
+    """One maximal stretch of constant coverage within a line group."""
+
+    low: int
+    high: int
+    coverage: Coverage
+
+
+def _sweep(group: LineGroup) -> list[Stretch]:
     """Cut the group into constant-coverage stretches with a sweep.
 
     Every old-row endpoint is a break-point, so between two consecutive
     break-points no row begins or ends.  Sweeping and maintaining the set of
     rows that have started but not ended yields the exact covering set for each
-    stretch in ``O(n log n)`` time, rather than scanning all rows per stretch.
+    stretch in ``O(n log n)`` time for the whole group, rather than scanning all
+    rows per stretch.  The covering set is updated only by the rows added or
+    removed at that break, and is shared structurally between stretches.
     """
     starts: dict[int, list[ProjectedRow]] = defaultdict(list)
     ends: dict[int, list[ProjectedRow]] = defaultdict(list)
@@ -125,19 +142,21 @@ def _sweep(group: LineGroup) -> list[tuple[int, int, list[ProjectedRow]]]:
         breaks.add(row.low)
         breaks.add(row.high)
 
-    active: dict[int, ProjectedRow] = {}
-    stretches: list[tuple[int, int, list[ProjectedRow]]] = []
+    coverage = EMPTY_COVERAGE
     ordered = sorted(breaks)
-    for left, right in pairwise(ordered):
+    stretches: list[Stretch] = []
+    for left, right in zip(ordered, ordered[1:]):
         if left == right:
             continue
-        for row in starts.get(left, []):
-            active[row.road.row] = row
-        for row in ends.get(left, []):
-            active.pop(row.road.row, None)
-        if active:
-            covering = sorted(active.values(), key=lambda row: row.road.row)
-            stretches.append((left, right, covering))
+        starting = starts.get(left, ())
+        ending = ends.get(left, ())
+        if starting or ending:
+            coverage = coverage.changed(
+                removed=tuple((row.road.row, row.forward) for row in ending),
+                added=tuple((row.road, row.forward) for row in starting),
+            )
+        if coverage:
+            stretches.append(Stretch(left, right, coverage))
     return stretches
 
 
@@ -152,13 +171,9 @@ def split_groups(groups: list[LineGroup]) -> list[NewSegment]:
     segments: list[NewSegment] = []
     number = 1
     for group in groups:
-        for low, high, covering in _sweep(group):
-            # Coverage direction is relative to the canonical axis the new
-            # segment runs along; "same"/"reverse" describe the old rows.
-            same = [row for row in covering if row.forward]
-            opposite = [row for row in covering if not row.forward]
-            start = group.point_at(low)
-            end = group.point_at(high)
+        for stretch in _sweep(group):
+            start = group.point_at(stretch.low)
+            end = group.point_at(stretch.high)
             segments.append(
                 NewSegment(
                     segment_id=f"N{number:05d}",
@@ -166,12 +181,10 @@ def split_groups(groups: list[LineGroup]) -> list[NewSegment]:
                     start=start,
                     end=end,
                     direction=_direction_between(start, end),
-                    axis_start=low,
-                    axis_end=high,
+                    axis_start=stretch.low,
+                    axis_end=stretch.high,
                     group_id=group.group_id,
-                    covering=tuple(row.road for row in covering),
-                    same_direction_covering=tuple(row.road for row in same),
-                    reverse_covering=tuple(row.road for row in opposite),
+                    coverage=stretch.coverage,
                 )
             )
             number += 1
@@ -186,6 +199,7 @@ def split_roads(roads: list[Road]) -> list[NewSegment]:
 __all__ = [
     "LineGroup",
     "ProjectedRow",
+    "Stretch",
     "group_by_line",
     "split_groups",
     "split_roads",

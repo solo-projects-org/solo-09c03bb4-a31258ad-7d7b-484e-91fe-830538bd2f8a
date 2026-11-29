@@ -138,6 +138,11 @@
       <a href="{{ url_for('sample_file', name='roads.csv') }}">示例道路表</a> ·
       <a href="{{ url_for('sample_file', name='diseases.csv') }}">示例病害表</a>
     </p>
+    <p class="lead" style="margin-top:6px;margin-bottom:0">
+      密集套叠样例（100 条同向嵌套路段 + 反向重合，可成对上传）：
+      <a href="{{ url_for('sample_file', name='roads_dense.csv') }}">密集道路表</a> ·
+      <a href="{{ url_for('sample_file', name='diseases_dense.csv') }}">密集病害表</a>
+    </p>
     {% endif %}
   </section>
 

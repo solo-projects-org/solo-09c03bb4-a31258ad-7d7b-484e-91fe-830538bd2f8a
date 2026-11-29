@@ -136,3 +136,30 @@ def test_gbk_encoded_upload_is_decoded(client):
     )
     assert response.status_code == 200
     assert "本批处理完成" in response.get_data(as_text=True)
+
+
+def test_write_failure_offers_no_downloads(client, monkeypatch, tmp_path):
+    from road_split.pipeline import BatchResult
+
+    def failing_write(self, binary):
+        binary.write(b"partial")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(BatchResult, "write_diseases_csv", failing_write)
+    response = client.post("/demo")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "结果写盘失败" in html
+    assert "/download/" not in html
+    # The half-written staging batch is gone; no leftover token can be served.
+    assert list((tmp_path / "batches").iterdir()) == []
+
+
+def test_download_streams_from_disk(client, tmp_path):
+    response = upload(client)
+    token = re.search(r'href="/download/([^/]+)/roads"', response.get_data(as_text=True)).group(1)
+    directory = tmp_path / "batches" / token
+    assert (directory / "roads.csv").is_file()
+    assert (directory / "diseases.csv").is_file()
+    download = client.get(f"/download/{token}/roads")
+    assert download.data == (directory / "roads.csv").read_bytes()
